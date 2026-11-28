@@ -109,26 +109,35 @@ describe('French 2021 CNI verso — cross-validation', () => {
     expect(evaluateGate3(xval).passed).toBe(true);
   });
 
-  it('French MRZ source + noisy recto id_number: routes to REVIEW, not REJECT', () => {
-    // Recto OCR misreads one character of the printed number; the verso MRZ is
-    // checksum-clean. This must NOT hard-reject a genuine user.
+  it('French MRZ + near-miss recto id_number (OCR noise): REVIEW, not REJECT', () => {
+    // Recto OCR misreads one character of the printed number (O for 0); the verso
+    // MRZ is checksum-clean. compareIdNumber returns 0.5 (above the near-miss floor),
+    // so this must route to REVIEW, not hard-reject a genuine user.
     const xval = crossValidate(recto({ id_number: '4LPARDOAP' }), versoFixed());
-    expect(xval.has_critical_failure).toBe(false);
+    expect(xval.field_scores.id_number.passed).toBe(false); // critical field failed to match exactly
+    expect(xval.has_critical_failure).toBe(false);          // but a near-miss is not a hard failure
     expect(xval.verdict).toBe('REVIEW');
     expect(evaluateGate3(xval).passed).toBe(true);
   });
 
-  it('French MRZ source + genuine name mismatch: REVIEW with critical field failed, not REJECT', () => {
-    // A clearly different surname — not an OCR near-miss — so full_name (critical)
-    // scores below 0.85 and fails. Every other field still matches the MRZ, so the
-    // weighted score stays high enough that, without the French-source handling, the
-    // critical failure would hard-reject (or the clamp would be needed to avoid a
-    // silent PASS). The French source must land this at REVIEW instead.
-    const xval = crossValidate(recto({ full_name: 'JEAN PIERRE LEGRAND' }), versoFixed());
-    expect(xval.field_scores.full_name.passed).toBe(false); // critical field did fail
-    expect(xval.has_critical_failure).toBe(false);           // but not treated as a hard failure
-    expect(xval.verdict).toBe('REVIEW');                     // routed to human review, never PASS or REJECT
-    expect(evaluateGate3(xval).passed).toBe(true);
+  it('SECURITY: French MRZ + wholesale different identity still hard-REJECTS', () => {
+    // A valid MRZ is not authentication — a forger can print a self-consistent fake.
+    // A back MRZ carrying a completely different identity than the recto must NOT be
+    // downgraded to REVIEW; every critical field is a genuine mismatch (score 0).
+    const xval = crossValidate(
+      recto({ id_number: 'XK12', full_name: 'MARIE CURIE', date_of_birth: '1900-12-31' }),
+      versoFixed(),
+    );
+    expect(xval.has_critical_failure).toBe(true);
+    expect(xval.verdict).toBe('REJECT');
+    expect(evaluateGate3(xval).passed).toBe(false);
+  });
+
+  it('SECURITY: French MRZ + missing recto id_number still hard-REJECTS', () => {
+    // A critical field present on only one side is never a near-miss — it hard-rejects.
+    const xval = crossValidate(recto({ id_number: '' }), versoFixed());
+    expect(xval.has_critical_failure).toBe(true);
+    expect(xval.verdict).toBe('REJECT');
   });
 
   it('French MRZ source still REJECTS an expired document', () => {

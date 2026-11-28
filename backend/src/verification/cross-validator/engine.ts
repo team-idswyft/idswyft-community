@@ -7,7 +7,7 @@
  */
 
 import type { FrontExtractionResult, BackExtractionResult, CrossValidationResult } from '@idswyft/shared';
-import { FIELD_WEIGHTS, THRESHOLD_PASS, THRESHOLD_REVIEW } from './config.js';
+import { FIELD_WEIGHTS, THRESHOLD_PASS, THRESHOLD_REVIEW, CRITICAL_NEARMISS_FLOOR } from './config.js';
 import { compareIdNumber, compareName, compareDate, compareNationality, compareAddress } from './comparators.js';
 import { normalizeDate } from './normalizers.js';
 import { validateDlNumber } from './dlNumberValidator.js';
@@ -116,10 +116,16 @@ export function crossValidate(
     };
   }
 
-  // A checksum-verified French MRZ (Piece C) is a trustworthy source of truth. When
-  // the back fields come from it, a critical mismatch against the recto's printed OCR
-  // routes to REVIEW instead of a hard reject — the discrepancy is far more likely
-  // recto OCR noise than fraud. Every other source keeps today's hard-reject behaviour.
+  // Narrow relief for a checksum-verified French MRZ (Piece C): a near-miss on a
+  // critical field — both sides present and still partially similar, the signature
+  // of recto OCR noise — routes to REVIEW instead of a hard reject, so a human
+  // adjudicates against the MRZ rather than auto-rejecting a genuine user.
+  //
+  // This is deliberately NOT a trust escalation. Valid MRZ check digits only prove
+  // the zone transcribed self-consistently; a forger can print a self-consistent
+  // fake. So the relief never applies to a genuine mismatch (score below the
+  // near-miss floor), a missing critical field, or a broadly inconsistent document
+  // (overall score below REVIEW) — those keep hard-rejecting exactly as before.
   const backIsFrenchMrz = !!(
     back.mrz_result &&
     (back.mrz_result as { source?: string }).source === 'french-mrz' &&
@@ -128,7 +134,7 @@ export function crossValidate(
 
   const fieldScores: Record<string, { score: number; passed: boolean; weight: number }> = {};
   let hasCriticalFailure = false;
-  let frenchMrzCriticalMismatch = false;
+  let frenchMrzNearMiss = false;
   let matchedWeight = 0;   // sum of weights for fields present on both sides
   let weightedScore = 0;   // sum of (score * weight) for matched fields
 
@@ -158,8 +164,12 @@ export function crossValidate(
     weightedScore += score * config.weight;
 
     if (config.critical && !passed) {
-      if (backIsFrenchMrz) {
-        frenchMrzCriticalMismatch = true;
+      // A French-MRZ near-miss (both present, still partially similar) is eligible
+      // for REVIEW; anything else — a genuine mismatch, a missing field, or any
+      // non-French source — is a hard critical failure, unchanged from before.
+      const isNearMiss = backIsFrenchMrz && bothPresent && score >= CRITICAL_NEARMISS_FLOOR;
+      if (isNearMiss) {
+        frenchMrzNearMiss = true;
       } else {
         hasCriticalFailure = true;
       }
@@ -214,28 +224,22 @@ export function crossValidate(
   const backExpiry = extractBackField(backPayload, 'expiry_date');
   const documentExpired = isExpired(frontExpiry, backExpiry);
 
-  // Determine verdict
+  // Determine verdict. A hard critical failure, an expired document, or a broadly
+  // inconsistent document (below REVIEW) all REJECT — unchanged, and unaffected by
+  // the French-MRZ source. The near-miss relief only moves a would-be PASS to REVIEW.
   let verdict: 'PASS' | 'REVIEW' | 'REJECT';
-  if (documentExpired) {
-    // An expired document is rejected regardless of source — the MRZ carries the
-    // expiry, so a French MRZ can only confirm the expiry, never excuse it.
+  if (hasCriticalFailure || documentExpired || overallScore < THRESHOLD_REVIEW) {
     verdict = 'REJECT';
-  } else if (hasCriticalFailure) {
-    verdict = 'REJECT';
-  } else if (overallScore < THRESHOLD_REVIEW) {
-    // A checksum-clean French MRZ never hard-rejects on a field discrepancy; it
-    // routes to REVIEW so a human adjudicates against the trustworthy MRZ.
-    verdict = backIsFrenchMrz ? 'REVIEW' : 'REJECT';
   } else if (overallScore >= THRESHOLD_PASS) {
     verdict = 'PASS';
   } else {
     verdict = 'REVIEW';
   }
 
-  // A single critical field can mismatch while the weighted score still clears PASS
-  // (e.g. only date_of_birth differs). For a French MRZ source, flag that for REVIEW
-  // rather than letting it pass silently.
-  if (frenchMrzCriticalMismatch && verdict === 'PASS') {
+  // A French-MRZ near-miss on a critical field (e.g. a single OCR character on the
+  // recto id number) can leave the weighted score high enough to clear PASS. Route
+  // it to REVIEW so a human adjudicates against the MRZ rather than auto-approving.
+  if (frenchMrzNearMiss && verdict === 'PASS') {
     verdict = 'REVIEW';
   }
 
