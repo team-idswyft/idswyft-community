@@ -29,6 +29,7 @@ import {
   decryptSecret,
   FLOW_PRESETS,
   applyPassportOverride,
+  isFrenchIdDocument,
 } from '@idswyft/shared';
 import type {
   HeadTurnLivenessMetadata,
@@ -1543,9 +1544,19 @@ router.post('/:verification_id/back-document',
       document_type,
     });
 
+    // Derive a French signal for the engine's verso MRZ path. A French back often
+    // carries only the MRZ as printed text, so the back image alone may not reveal
+    // it is French. The front step already resolved or detected the issuing country;
+    // fall back to "RÉPUBLIQUE FRANÇAISE" printed on the recto.
+    const frontStateForHint = await loadSessionState(verification_id);
+    const frontOcrForHint = frontStateForHint?.front_extraction?.ocr as Record<string, unknown> | undefined;
+    const backIssuingCountry =
+      (frontOcrForHint?.issuing_country as string | undefined)
+      || (isFrenchIdDocument(frontOcrForHint?.raw_text as string | undefined) ? 'FR' : undefined);
+
     // Run back extraction (country context flows to Gate 2 via session state)
     const backResult = engineClient.isEnabled()
-      ? await engineClient.extractBack(req.file.buffer)
+      ? await engineClient.extractBack(req.file.buffer, { issuingCountry: backIssuingCountry })
       : await extractBackDocument(documentPath);
 
     // Ephemeral cleanup: demo files are deleted immediately after extraction
