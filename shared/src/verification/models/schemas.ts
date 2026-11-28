@@ -111,6 +111,12 @@ const MRZResultSchema = z.object({
   raw_lines: z.array(z.string()),
   fields: z.record(z.string()).optional(),
   checksums_valid: z.boolean(),
+  // Set to 'french-mrz' when the fields come from the check-digit-verified French
+  // MRZ reader (Piece C). Cross-validation treats a checksum-clean French MRZ as a
+  // trustworthy source: a mismatch against the recto's printed OCR routes to REVIEW
+  // rather than a hard reject, since the discrepancy is far more likely recto OCR
+  // noise than fraud. Absent for every other source, which keeps their path unchanged.
+  source: z.string().optional(),
 }).passthrough();
 
 // --- Back Extraction Result ---

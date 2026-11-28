@@ -116,8 +116,19 @@ export function crossValidate(
     };
   }
 
+  // A checksum-verified French MRZ (Piece C) is a trustworthy source of truth. When
+  // the back fields come from it, a critical mismatch against the recto's printed OCR
+  // routes to REVIEW instead of a hard reject — the discrepancy is far more likely
+  // recto OCR noise than fraud. Every other source keeps today's hard-reject behaviour.
+  const backIsFrenchMrz = !!(
+    back.mrz_result &&
+    (back.mrz_result as { source?: string }).source === 'french-mrz' &&
+    back.mrz_result.checksums_valid
+  );
+
   const fieldScores: Record<string, { score: number; passed: boolean; weight: number }> = {};
   let hasCriticalFailure = false;
+  let frenchMrzCriticalMismatch = false;
   let matchedWeight = 0;   // sum of weights for fields present on both sides
   let weightedScore = 0;   // sum of (score * weight) for matched fields
 
@@ -147,7 +158,11 @@ export function crossValidate(
     weightedScore += score * config.weight;
 
     if (config.critical && !passed) {
-      hasCriticalFailure = true;
+      if (backIsFrenchMrz) {
+        frenchMrzCriticalMismatch = true;
+      } else {
+        hasCriticalFailure = true;
+      }
     }
 
     const status = passed ? '✅' : (config.critical ? '❌ CRITICAL' : '⚠️');
@@ -201,11 +216,26 @@ export function crossValidate(
 
   // Determine verdict
   let verdict: 'PASS' | 'REVIEW' | 'REJECT';
-  if (hasCriticalFailure || documentExpired || overallScore < THRESHOLD_REVIEW) {
+  if (documentExpired) {
+    // An expired document is rejected regardless of source — the MRZ carries the
+    // expiry, so a French MRZ can only confirm the expiry, never excuse it.
     verdict = 'REJECT';
+  } else if (hasCriticalFailure) {
+    verdict = 'REJECT';
+  } else if (overallScore < THRESHOLD_REVIEW) {
+    // A checksum-clean French MRZ never hard-rejects on a field discrepancy; it
+    // routes to REVIEW so a human adjudicates against the trustworthy MRZ.
+    verdict = backIsFrenchMrz ? 'REVIEW' : 'REJECT';
   } else if (overallScore >= THRESHOLD_PASS) {
     verdict = 'PASS';
   } else {
+    verdict = 'REVIEW';
+  }
+
+  // A single critical field can mismatch while the weighted score still clears PASS
+  // (e.g. only date_of_birth differs). For a French MRZ source, flag that for REVIEW
+  // rather than letting it pass silently.
+  if (frenchMrzCriticalMismatch && verdict === 'PASS') {
     verdict = 'REVIEW';
   }
 

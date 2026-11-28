@@ -307,9 +307,17 @@ export async function extractFront(
 /**
  * Extract back document data via the engine worker.
  */
-export async function extractBack(imageBuffer: Buffer): Promise<BackExtractionResult> {
-  logger.info('Calling engine: /extract/back');
-  return callEngine<BackExtractionResult>('/extract/back', imageBuffer, {});
+export async function extractBack(
+  imageBuffer: Buffer,
+  opts: { issuingCountry?: string } = {},
+): Promise<BackExtractionResult> {
+  logger.info('Calling engine: /extract/back', { issuingCountry: opts.issuingCountry });
+  const metadata: Record<string, string> = {};
+  // The French backs (old CNI, 2021 CNI TD1) carry the MRZ as printed text, not a
+  // barcode. Passing the issuing country lets the engine fire the PaddleOCR MRZ read
+  // even when the back image's own OCR is too weak to reveal a French signal.
+  if (opts.issuingCountry) metadata.issuing_country = opts.issuingCountry;
+  return callEngine<BackExtractionResult>('/extract/back', imageBuffer, metadata);
 }
 
 /**

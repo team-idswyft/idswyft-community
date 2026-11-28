@@ -443,7 +443,8 @@ router.post('/back', upload.single('file'), async (req: Request, res: Response) 
       address: (barcodeData.parsed_data as any).address || '',
     } : null);
 
-    // 3. MRZ detection from raw OCR text
+    // 3. MRZ detection. rawText holds the barcode scanner's own OCR pass; the
+    //    non-French path below uses it unchanged.
     const rawText = barcodeData?.raw_text || '';
     const backIssuingCountry = (req.body?.issuing_country as string | undefined) || undefined;
 
@@ -453,18 +454,35 @@ router.post('/back', upload.single('file'), async (req: Request, res: Response) 
     let mrzForGate: BackExtractionResult['mrz_result'] = null;
     let hasMrz = false;
 
-    // French documents take the ported Preuvid reader so French MRZ formats (old
-    // CNI, 2021 CNI TD1, driving licence) are read and check-digit verified. The
-    // French back often carries only the MRZ, so the FRA issuing country in the
-    // MRZ is a second gate signal on top of any printed French text. The reader
-    // is pure; for non-French documents its result is discarded and the existing
-    // path runs unchanged.
-    const frenchReading = rawText && mightBeFrench(rawText, backIssuingCountry) ? readMrzFromText(rawText) : null;
+    // French backs (old CNI, 2021 CNI TD1, driving licence) carry the MRZ as printed
+    // text, not a barcode. The barcode scanner's Tesseract pass (whose text is in
+    // rawText) drops the MRZ filler '<' and so can never parse the fixed-width zone.
+    // Only when the document looks French, run the engine's PaddleOCR on the back —
+    // exactly as /front does — and read the MRZ from that cleaner text. Non-French
+    // documents never trigger this pass and keep today's output byte-for-byte.
+    let frenchReading: MrzReading | null = null;
+    if (mightBeFrench(rawText, backIssuingCountry)) {
+      let frenchRawText = '';
+      try {
+        const ocrBack = await ocrService.processDocumentFromBuffer(imageBuffer, 'auto', backIssuingCountry, undefined);
+        frenchRawText = ocrBack?.raw_text || '';
+      } catch {
+        frenchRawText = '';
+      }
+      // Fall back to the barcode OCR text if PaddleOCR produced nothing.
+      if (!frenchRawText) frenchRawText = rawText;
+      if (frenchRawText && mightBeFrench(frenchRawText, backIssuingCountry)) {
+        frenchReading = readMrzFromText(frenchRawText);
+      }
+    }
     const frenchBack = isFrenchIdDocument(
       rawText, backIssuingCountry, frenchReading?.fields.issuing_country.value,
     );
 
-    if (frenchBack && frenchReading) {
+    // Valid-only: emit the MRZ result and MRZ-sourced fields only when the check
+    // digits validate. A noisy or partial read falls through to the existing path,
+    // so the back never NEWLY trips BACK_MRZ_CHECKSUM_FAILED and output never regresses.
+    if (frenchBack && frenchReading && frenchReading.valid) {
       hasMrz = true;
       const f = frenchReading.fields;
       // A field whose check digit failed is never passed on (the fork's literal
@@ -487,26 +505,30 @@ router.post('/back', upload.single('file'), async (req: Request, res: Response) 
         raw_lines: frenchReading.lines,
         fields,
         checksums_valid: frenchReading.valid,
+        // Marks these fields as sourced from the check-digit-verified French MRZ, so
+        // cross-validation treats them as trustworthy and routes a recto-OCR mismatch
+        // to REVIEW rather than a hard reject.
+        source: 'french-mrz',
       };
-      if (!qrPayload) {
-        finalQrPayload = {
-          first_name: fields.first_name || '',
-          last_name: fields.last_name || '',
-          full_name: fields.full_name || '',
-          date_of_birth: fields.date_of_birth || '',
-          id_number: fields.document_number || '',
-          expiry_date: fields.expiry_date || '',
-          nationality: fields.nationality || '',
-          address: '',
-        };
-        // Line-count → ICAO format. The 2021 CNI (3×30) is TD1; the one-line
-        // driving licence and the old 2×36 CNI fall to TD2. Gate 2 only tests
-        // the MRZ_ prefix, so this is a deliberate change: French MRZ back sides
-        // now present as MRZ_ and reach Gate 2's MRZ cross-check.
-        barcodeFormat = frenchReading.lines.length === 3
-          ? 'MRZ_TD1'
-          : (frenchReading.lines[0]?.length === 44 ? 'MRZ_TD3' : 'MRZ_TD2');
-      }
+      // A valid French MRZ is the authoritative source for the back. It overrides any
+      // phantom barcode the OCR fabricated — the back scanner reports a partial PDF417
+      // when Tesseract mistakes card-title text (e.g. "IDENTITE") for an id_number,
+      // which otherwise poisons cross-validation. Replace both the payload and format.
+      finalQrPayload = {
+        first_name: fields.first_name || '',
+        last_name: fields.last_name || '',
+        full_name: fields.full_name || '',
+        date_of_birth: fields.date_of_birth || '',
+        id_number: fields.document_number || '',
+        expiry_date: fields.expiry_date || '',
+        nationality: fields.nationality || '',
+        address: '',
+      };
+      // Line-count → ICAO format. The 2021 CNI (3×30) is TD1; the one-line driving
+      // licence and the old 2×36 CNI fall to TD2. Gate 2 only tests the MRZ_ prefix.
+      barcodeFormat = frenchReading.lines.length === 3
+        ? 'MRZ_TD1'
+        : (frenchReading.lines[0]?.length === 44 ? 'MRZ_TD3' : 'MRZ_TD2');
     } else {
       // Non-French: existing extractMRZFromText path, byte-for-byte unchanged.
       const mrzResult = extractMRZFromText(rawText);
