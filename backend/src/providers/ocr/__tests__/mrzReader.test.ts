@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { fitLineVariants, normalizeMrzLine, readMrzFromText } from '@idswyft/shared';
+import { fitLineVariants, normalizeMrzLine, readMrzFromText, MAX_PARSES_PER_CALL } from '@idswyft/shared';
+import type { ParseBudget } from '@idswyft/shared';
+
+const budget = (remaining = MAX_PARSES_PER_CALL): ParseBudget => ({ remaining, truncated: false });
 
 // Tolerant MRZ reader, ported from the Preuvid fork (MIT). It lives in
 // @idswyft/shared so the backend vitest suite (the only suite CI runs) covers
@@ -164,6 +167,51 @@ describe('readMrzFromText', () => {
     expect(r.valid).toBe(false);
     expect(r.fields.document_number.check).toBe('failed');
     expect(r.fields.document_number.confidence).toBeLessThan(0.95);
+  });
+
+  // DoS bound: the reader runs on the public, unauthenticated extract endpoints,
+  // so a crafted upload with many MRZ-like lines must not fan out without limit.
+  // Only the last few MRZ-like lines (the document edge) are scanned.
+  it('scans only the trailing MRZ-like lines (crafted-upload bound)', () => {
+    const noise = Array(12).fill('ZZ9999ZZ99<<<<<<<<<<<<<<<<<<<<'); // MRZ-shaped, never valid
+    // Real MRZ pushed above the trailing window by noise → not reached.
+    const above = readMrzFromText([...CNI_2021, ...noise].join('\n'));
+    expect(above?.valid ?? false).toBe(false);
+    // Real MRZ within the trailing window → still read.
+    const within = readMrzFromText([...noise.slice(0, 3), ...CNI_2021].join('\n'));
+    expect(within?.valid).toBe(true);
+    expect(within!.fields.document_number.value).toBe('4LPARD0AP');
+  });
+
+  it('bounds total parses on a crafted worst case (global budget)', () => {
+    // Six ~33-char lines of single `<` runs: they fit both TD1 (3x30) and 2x36
+    // within the length gap, so every window block maximises its combinations.
+    // Without the budget this fans out past 50k parses; the cap must hold it.
+    const line = 'A<'.repeat(16).slice(0, 33); // "A<A<...A" — 16 single-`<` runs
+    const flood = Array(6).fill(line).join('\n');
+    const b = budget();
+    const t0 = Date.now();
+    expect(() => readMrzFromText(flood, b)).not.toThrow();
+    const elapsed = Date.now() - t0;
+    const used = MAX_PARSES_PER_CALL - b.remaining;
+    expect(used).toBeLessThanOrEqual(MAX_PARSES_PER_CALL);
+    expect(b.truncated).toBe(true);        // the crafted input did hit the cap
+    expect(elapsed).toBeLessThan(5000);    // capped worst case stays well-bounded
+  });
+
+  it('fails closed when the budget truncates the search (never valid)', () => {
+    // The lost-filler passport needs several parses to resolve. A full budget
+    // reads it valid; any budget too small to finish must NOT report valid=true —
+    // a truncated search cannot prove its reading unique.
+    const input = text(['P<FRALEFEBVRE<<JEAN<PIERRE<<<<<<<< <<<', PASSPORT[1]]);
+    const full = budget();
+    expect(readMrzFromText(input, full)!.valid).toBe(true);
+    const used = MAX_PARSES_PER_CALL - full.remaining;
+    expect(used).toBeGreaterThan(1);
+    const starved = budget(1); // one parse, far fewer than needed
+    const r = readMrzFromText(input, starved);
+    expect(starved.truncated).toBe(true);
+    expect(r?.valid ?? false).toBe(false); // fail closed, not a trusted reading
   });
 });
 

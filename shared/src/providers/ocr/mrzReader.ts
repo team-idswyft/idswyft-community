@@ -79,11 +79,33 @@ const MAX_VARIANTS_PER_LINE = 60;
 const MAX_COMBINATIONS = 6000;
 /**
  * Cap on candidate MRZ-like lines scanned per call. A real MRZ is 1–3 lines at
- * the document edge; this bounds total work when OCR (or a crafted upload)
- * yields many MRZ-like lines. The band sits at the bottom, so the last lines are
- * kept.
+ * the document edge; this bounds the number of (format, window) blocks when OCR
+ * (or a crafted upload) yields many MRZ-like lines. The band sits at the bottom,
+ * so the last lines are kept.
  */
-const MAX_CANDIDATE_LINES = 20;
+const MAX_CANDIDATE_LINES = 6;
+/**
+ * Global cap on `mrz` library parses per readMrzFromText call. The reader runs on
+ * the public, unauthenticated extract endpoints (/front and /back), so a crafted
+ * upload with many MRZ-like lines must not fan out to hundreds of thousands of
+ * parses. The cutoff is a deterministic parse count, never wall-clock, so the same
+ * input always yields the same reading (the deterministic-decision invariant). A
+ * legitimate document finishes far below this; the cap only bites adversarial input.
+ */
+// Legitimate documents resolve in under ~50 parses (a clean read is 1–8, the
+// worst degraded fixture 42) because the search stops at the first valid reading.
+// A single maxed block is ~6000 parses, so this cap leaves generous headroom for
+// a genuine read while holding the adversarial worst case near a second of CPU.
+export const MAX_PARSES_PER_CALL = 10000;
+
+/**
+ * Mutable parse budget threaded through one readMrzFromText call. `truncated` is
+ * set once a parse is refused for want of budget: a truncated search may have
+ * skipped a second valid reading, so its uniqueness guards must fail closed.
+ */
+export interface ParseBudget { remaining: number; truncated: boolean }
+
+function newBudget(): ParseBudget { return { remaining: MAX_PARSES_PER_CALL, truncated: false }; }
 
 // Characters the OCR returns in place of `<`.
 const FILLER_LOOKALIKES = /[«‹≤(\[{]/g;
@@ -170,7 +192,12 @@ export function fitLineVariants(s: string, length: number): string[] {
   return out.slice(0, MAX_VARIANTS_PER_LINE);
 }
 
-function safeParse(lines: string[]): ParseResult | null {
+function safeParse(lines: string[], budget: ParseBudget): ParseResult | null {
+  // Charge every parse against the global budget; once spent, the search stops
+  // producing new parses, which bounds worst-case CPU deterministically. A refusal
+  // marks the search truncated so the uniqueness guards downstream fail closed.
+  if (budget.remaining <= 0) { budget.truncated = true; return null; }
+  budget.remaining--;
   try {
     return parseMRZ(lines, { autocorrect: true });
   } catch {
@@ -232,7 +259,7 @@ const DIGIT_TO_LETTER: Record<string, string> = { '0': 'O', '1': 'I', '2': 'Z', 
  * substitution: on the benchmark it found readings valid per the check digits but
  * wrong (TK21Z read TK2ZZ, returned TKZ2Z).
  */
-function repairByCheckDigits(lines: string[], parsed: ParseResult): { lines: string[]; parsed: ParseResult } | null {
+function repairByCheckDigits(lines: string[], parsed: ParseResult, budget: ParseBudget): { lines: string[]; parsed: ParseResult } | null {
   const failing = parsed.details.filter(d => isCheckField(d.field) && !d.valid);
   if (failing.length === 0) return null;
 
@@ -268,13 +295,16 @@ function repairByCheckDigits(lines: string[], parsed: ParseResult): { lines: str
 
   const solutions = new Map<string, { lines: string[]; parsed: ParseResult }>();
   const tryCandidate = (cand: string[]) => {
-    const r = safeParse(cand);
+    const r = safeParse(cand, budget);
     if (r && allChecksValid(r)) solutions.set(protectedSignature(r), { lines: cand, parsed: r });
   };
 
   for (const p of positions) {
     for (const ch of CONFUSIONS[lines[p.line][p.col]]) tryCandidate(substitute(lines, [{ ...p, ch }]));
   }
+  // A truncated repair may have skipped a second solution; its uniqueness check is
+  // unsound, so apply no correction rather than trust a possibly-false unique fix.
+  if (budget.truncated) return null;
   if (solutions.size !== 1) return null;
   return [...solutions.values()][0];
 }
@@ -345,7 +375,7 @@ function nameLineIndex(format: Format): number {
   return format.lines === 3 ? 2 : 0;
 }
 
-function readBlock(rawBlock: string[], format: Format): { lines: string[]; parsed: ParseResult; before: string[]; ambiguous: boolean } | null {
+function readBlock(rawBlock: string[], format: Format, budget: ParseBudget): { lines: string[]; parsed: ParseResult; before: string[]; ambiguous: boolean } | null {
   const block = repairHeader(rawBlock, format);
   const nameLine = nameLineIndex(format);
   const variants = block.map((l, i) => {
@@ -376,7 +406,7 @@ function readBlock(rawBlock: string[], format: Format): { lines: string[]; parse
   let best: { lines: string[]; parsed: ParseResult; score: number } | null = null;
   const validBySignature = new Map<string, { lines: string[]; parsed: ParseResult }>();
   for (const c of combos) {
-    const r = safeParse(c);
+    const r = safeParse(c, budget);
     if (!r) continue;
     if (allChecksValid(r)) {
       const sig = protectedSignature(r);
@@ -386,6 +416,18 @@ function readBlock(rawBlock: string[], format: Format): { lines: string[]; parse
     }
     const s = checkScore(r);
     if (!best || s > best.score) best = { lines: c, parsed: r, score: s };
+  }
+
+  // The budget cut the search short: a second valid signature may exist but was
+  // never parsed, so the uniqueness guards below are unsound. Fail closed — treat
+  // any valid signature as ambiguous (forces valid=false) and skip the repair step.
+  if (budget.truncated) {
+    if (validBySignature.size >= 1) {
+      const first = [...validBySignature.values()][0];
+      return { lines: first.lines, parsed: first.parsed, before: first.lines, ambiguous: true };
+    }
+    if (!best) return null;
+    return { lines: best.lines, parsed: best.parsed, before: best.lines, ambiguous: false };
   }
 
   if (validBySignature.size === 1) {
@@ -401,7 +443,7 @@ function readBlock(rawBlock: string[], format: Format): { lines: string[]; parse
   }
   if (!best) return null;
 
-  const fixed = repairByCheckDigits(best.lines, best.parsed);
+  const fixed = repairByCheckDigits(best.lines, best.parsed, budget);
   if (fixed) return { ...fixed, before: best.lines, ambiguous: false };
   return { lines: best.lines, parsed: best.parsed, before: best.lines, ambiguous: false };
 }
@@ -527,7 +569,7 @@ function buildReading(ocrLines: string[], lines: string[], parsed: ParseResult, 
  * Finds and reads the MRZ in an OCR text (one line per text line). Returns null
  * if no block looks like a decodable MRZ.
  */
-export function readMrzFromText(rawText: string): MrzReading | null {
+export function readMrzFromText(rawText: string, budget: ParseBudget = newBudget()): MrzReading | null {
   if (!rawText) return null;
   // Lines that do not look like an MRZ (blank line, noise) are skipped: the OCR
   // sometimes inserts them between two lines of the band.
@@ -547,13 +589,20 @@ export function readMrzFromText(rawText: string): MrzReading | null {
       // Single line: only a driving licence ("D1"), so as not to read an isolated TD1 line.
       if (format.lines === 1 && !/^D[1I]/.test(lines[0])) continue;
 
-      const read = readBlock(lines, format);
-      if (!read) continue;
-      const extra = diffCorrections(read.before, read.lines);
-      const reading = buildReading(lines, read.lines, read.parsed, extra, read.ambiguous);
-      const score = (reading.valid ? 1000 : 0) + checkScore(read.parsed) * 10
-        - lines.reduce((a, l) => a + Math.abs(l.length - format.length), 0);
-      if (!best || score > best.score) best = { reading, score };
+      const read = readBlock(lines, format, budget);
+      if (read) {
+        const extra = diffCorrections(read.before, read.lines);
+        const reading = buildReading(lines, read.lines, read.parsed, extra, read.ambiguous);
+        const score = (reading.valid ? 1000 : 0) + checkScore(read.parsed) * 10
+          - lines.reduce((a, l) => a + Math.abs(l.length - format.length), 0);
+        if (!best || score > best.score) best = { reading, score };
+        // A reading whose check digits all validate is authoritative — stop the
+        // search rather than scanning the remaining formats and windows.
+        if (reading.valid) return best.reading;
+      }
+      // Budget spent: return the best reading found so far. Deterministic — the
+      // cutoff point depends only on the input, not on timing.
+      if (budget.remaining <= 0) return best?.reading ?? null;
     }
   }
   return best?.reading ?? null;
